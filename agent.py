@@ -18,14 +18,12 @@ import importlib
 import asyncio
 from datetime import datetime
 from dotenv import load_dotenv
-from livekit import agents
+from livekit import agents, rtc
 from livekit.agents import AutoSubscribe, JobContext, WorkerOptions, cli, AgentSession, llm
-from livekit.plugins import openai, deepgram, silero, groq
+from livekit.plugins import deepgram, silero, groq
 
-# Global session reference for data channel access
-_session_room = None
-
-load_dotenv(".env.local")
+# Resolve .env.local next to this file so the agent works from any working directory.
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local"))
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # The IB client roleplay is the default. Set KNOWLEDGE_MODULE=knowledge (or
 # knowledge_jane) to run one of the original advisor cartridges instead.
@@ -261,17 +259,15 @@ class UniversalAdvisor(agents.Agent):
         super().__init__(instructions=system_prompt)
 
 
-async def _broadcast_message(message_type: str, text: str, speaker: str | None = None) -> None:
+async def _broadcast_message(room: rtc.Room, message_type: str, text: str, speaker: str | None = None) -> None:
     """Broadcast a message to frontend via data channel.
-    
+
     Args:
-        message_type: Type of message ('agent_response' or 'user_input')
+        room: The job's LiveKit room
+        message_type: Type of message ('agent_response', 'user_input', or 'debrief')
         text: Message content to broadcast
         speaker: Display name to show on-screen for the transcript
     """
-    if not _session_room:
-        return
-    
     try:
         message = {
             "type": message_type,
@@ -279,70 +275,13 @@ async def _broadcast_message(message_type: str, text: str, speaker: str | None =
             "speaker": speaker or "System",
             "timestamp": datetime.now().isoformat()
         }
-        await _session_room.local_participant.publish_data(
+        await room.local_participant.publish_data(
             json.dumps(message).encode(),
+            reliable=True,
             topic="transcript"
         )
     except Exception as e:
         logger.error(f"Failed to publish {message_type}: {e}")
-
-
-class TranscriptCaptureTTS(deepgram.TTS):
-    """Wrapper around Deepgram TTS that logs synthesized agent speech.
-    
-    Captures all synthesized speech from the advisor and:
-    - Logs it to the console (colored green with 🤖 emoji)
-    - Logs it to the application logger
-    - Conversation text is broadcast from the committed session item event
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-    
-    async def synthesize(self, text: str, **kwargs):
-        """Synthesize text to speech and log it.
-        
-        Args:
-            text: Text to synthesize
-            **kwargs: Additional arguments passed to parent synthesize
-        
-        Returns:
-            Audio frames from parent synthesize method
-        """
-        if text and text.strip():
-            print(f"\n\033[92m🤖 {AGENT_ROLE_LABEL}: {text}\033[0m\n", flush=True)
-            logger.info(f"AGENT_SAID: {text}")
-        
-        return await super().synthesize(text, **kwargs)
-
-
-class TranscriptCaptureSTT(deepgram.STT):
-    """Wrapper around Deepgram STT that logs recognized user speech.
-    
-    Captures all recognized speech from the client and:
-    - Logs it to the console (colored blue with 👤 emoji)
-    - Logs it to the application logger
-    - Conversation text is broadcast from the committed session item event
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-    
-    async def recognize(self, *args, **kwargs):
-        """Recognize speech and log the transcript.
-        
-        Args:
-            *args: Positional arguments passed to parent recognize
-            **kwargs: Keyword arguments passed to parent recognize
-        
-        Returns:
-            Recognition result from parent method
-        """
-        result = await super().recognize(*args, **kwargs)
-        
-        if result and result.text and result.text.strip():
-            print(f"\n\033[94m👤 {USER_ROLE_LABEL}: {result.text}\033[0m\n", flush=True)
-            logger.info(f"USER_SAID: {result.text}")
-        
-        return result
 
 
 async def entrypoint(ctx: JobContext):
@@ -358,11 +297,8 @@ async def entrypoint(ctx: JobContext):
     Args:
         ctx: JobContext from LiveKit containing room and participant info
     """
-    global _session_room
-    
-    # Connect to the room and store reference for data channel broadcasting
+    # Connect to the room; transcript events are broadcast over its data channel
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-    _session_room = ctx.room
 
     # Wait for client to join
     participant = await ctx.wait_for_participant()
@@ -383,10 +319,13 @@ async def entrypoint(ctx: JobContext):
     # Build the Universal Advisor from MISSION_CONTEXT cartridge
     advisor = UniversalAdvisor(mission_context=knowledge.MISSION_CONTEXT)
     
-    # Create session with transcript-capturing STT and TTS
+    # Create session; transcript text is logged and broadcast from conversation events
+    debrief_requested = False
+    _background_tasks: set[asyncio.Task] = set()  # keep broadcast tasks referenced until done
+
     session = AgentSession(
         vad=tuned_vad,
-        stt=TranscriptCaptureSTT(
+        stt=deepgram.STT(
             model="nova-2",
             language="en"
         ),
@@ -394,10 +333,31 @@ async def entrypoint(ctx: JobContext):
             model=GROQ_MODEL,
             api_key=os.getenv("GROQ_API_KEY")
         ),
-        tts=TranscriptCaptureTTS(model="aura-2-mars-en"),
-        allow_interruptions=True,
-        min_endpointing_delay=0.1,
+        tts=deepgram.TTS(model="aura-2-mars-en"),
+        turn_handling={
+            "endpointing": {"min_delay": 0.1},
+            "interruption": {"enabled": True},
+        },
     )
+
+    @session.on("close")
+    def on_session_close(event):
+        """Tell the analyst when the avatar stops because of a provider error.
+
+        Without this, an invalid Groq/Deepgram key leaves the avatar silently in
+        the room and the UI waiting forever.
+        """
+        if event.error is None:
+            return
+        reason = str(getattr(event.error, "error", event.error))
+        logger.error(f"Session closed due to error: {reason}")
+        notice = (
+            f"{AGENT_ROLE_LABEL.title()} stopped because of a server error ({reason}). "
+            "Check the API keys in .env.local and the agent log, then start a new session."
+        )
+        task = asyncio.create_task(_broadcast_message(ctx.room, "system_error", notice, speaker="System"))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     @session.on("conversation_item_added")
     def on_conversation_item_added(event):
@@ -410,14 +370,25 @@ async def entrypoint(ctx: JobContext):
         if not text:
             return
 
+        nonlocal debrief_requested
+
         if item.role == "assistant":
-            message_type, speaker = "agent_response", AGENT_ROLE_LABEL
+            message_type = "debrief" if debrief_requested else "agent_response"
+            speaker = AGENT_ROLE_LABEL
+            print(f"\n\033[92m🤖 {AGENT_ROLE_LABEL}: {text}\033[0m\n", flush=True)
+            logger.info(f"AGENT_SAID: {text}")
         elif item.role == "user":
             message_type, speaker = "user_input", USER_ROLE_LABEL
+            print(f"\n\033[94m👤 {USER_ROLE_LABEL}: {text}\033[0m\n", flush=True)
+            logger.info(f"USER_SAID: {text}")
+            if "end simulation" in text.lower() or "debrief" in text.lower():
+                debrief_requested = True
         else:
             return
 
-        asyncio.create_task(_broadcast_message(message_type, text, speaker=speaker))
+        task = asyncio.create_task(_broadcast_message(ctx.room, message_type, text, speaker=speaker))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     await session.start(room=ctx.room, agent=advisor)
     

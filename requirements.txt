@@ -1,11 +1,15 @@
-ffmpeg-python>=0.2.0
+# LiveKit voice agent. Keep the agents framework and its plugins on the same
+# minor release: plugins from an older line (e.g. silero 0.x) install without
+# complaint but are not compatible with agents 1.x at runtime.
 livekit>=1.1.0
-livekit-agents[openai]~=1.3
-livekit-plugins-deepgram>=1.3.11
-livekit-plugins-groq
-livekit-plugins-noise-cancellation~=0.2
-livekit-plugins-openai>=1.3.11
-livekit-plugins-silero~=0.2
-pydub>=0.25.1
+livekit-api>=1.0.0
+livekit-agents[deepgram,groq,openai,silero]~=1.8.9
+livekit-plugins-deepgram~=1.8.9
+livekit-plugins-groq~=1.8.9
+livekit-plugins-openai~=1.8.9
+livekit-plugins-silero~=1.8.9
 python-dotenv>=1.2.1
-streamlit>=1.36.0
+
+# Session/token API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
