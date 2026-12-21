@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from livekit import api as lk_api
+from pydantic import BaseModel
 
 ROOT_DIR = Path(__file__).resolve().parent
 
@@ -24,6 +26,23 @@ KNOWLEDGE_MODULE = os.getenv("KNOWLEDGE_MODULE", "knowledge_ib")
 LIVEKIT_URL = os.getenv("LIVEKIT_URL", "")
 LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "")
 LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+SETTINGS_FILE = ROOT_DIR / "settings.json"
+
+
+class SimulationSettings(BaseModel):
+    """Trainer-controlled behaviour of the client avatar, set from /admin."""
+
+    difficulty: Literal["supportive", "standard", "tough", "aggressive"] = "standard"
+    interruptions: Literal["off", "occasional", "frequent"] = "off"
+    speak_debrief: bool = False
+
+
+def load_settings() -> SimulationSettings:
+    try:
+        return SimulationSettings(**json.loads(SETTINGS_FILE.read_text()))
+    except (FileNotFoundError, ValueError):
+        return SimulationSettings()
 
 
 def load_scenario() -> dict[str, Any]:
@@ -45,7 +64,7 @@ def public_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def create_session() -> dict[str, Any]:
+def create_session(settings: SimulationSettings) -> dict[str, Any]:
     """Create a one-hour LiveKit join token for a new practice room."""
     missing = [
         name
@@ -68,6 +87,8 @@ def create_session() -> dict[str, Any]:
         lk_api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
         .with_identity(identity)
         .with_name("Analyst")
+        # The agent reads this snapshot when the analyst joins.
+        .with_metadata(settings.model_dump_json())
         .with_grants(
             lk_api.VideoGrants(
                 room_join=True,
@@ -96,7 +117,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["GET"],
+    allow_methods=["GET", "PUT"],
     allow_headers=["*"],
 )
 
@@ -112,7 +133,28 @@ def session() -> dict[str, Any]:
         scenario = load_scenario()
     except (ImportError, AttributeError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    return {**create_session(), "scenario": public_scenario(scenario)}
+    settings = load_settings()
+    return {
+        **create_session(settings),
+        "scenario": public_scenario(scenario),
+        "settings": settings.model_dump(),
+    }
+
+
+@app.get("/api/admin/settings")
+def get_settings() -> dict[str, Any]:
+    return {**load_settings().model_dump(), "passwordRequired": bool(ADMIN_PASSWORD)}
+
+
+@app.put("/api/admin/settings")
+def put_settings(
+    settings: SimulationSettings,
+    x_admin_password: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if ADMIN_PASSWORD and x_admin_password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Incorrect admin password.")
+    SETTINGS_FILE.write_text(settings.model_dump_json(indent=2))
+    return settings.model_dump()
 
 
 frontend_dist = ROOT_DIR / "frontend" / "dist"

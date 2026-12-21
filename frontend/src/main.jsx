@@ -1,6 +1,7 @@
 import { Component } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import Admin from "./Admin";
 import "./styles.css";
 
 class AppErrorBoundary extends Component {
@@ -18,4 +19,6 @@ class AppErrorBoundary extends Component {
   }
 }
 
-createRoot(document.getElementById("root")).render(<AppErrorBoundary><App /></AppErrorBoundary>);
+const Page = window.location.pathname.replace(/\/+$/, "") === "/admin" ? Admin : App;
+
+createRoot(document.getElementById("root")).render(<AppErrorBoundary><Page /></AppErrorBoundary>);

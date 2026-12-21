@@ -109,3 +109,34 @@ details li + li { margin-top: 7px; }
 @media (max-width: 900px) { .workspace { grid-template-columns: 285px minmax(0, 1fr); }.session-panel { padding: 30px 23px; }.message { max-width: 88%; } }
 @media (max-width: 700px) { .topbar { height: 58px; padding: 0 16px; }.brand-context, .connection { display: none; }.workspace { display: block; min-height: auto; }.session-panel { padding: 20px 18px 0; border-right: 0; }.session-intro { display: none; }.client-card { margin-top: 0; padding-top: 0; border-top: 0; }.case-sheet { max-height: 430px; }.session-tips { display: none; }.conversation-panel { min-height: calc(100vh - 219px); }.call-header { padding: 13px 18px; }.call-person span { max-width: 160px; }.agent-state { display: none; }.transcript { min-height: 390px; padding: 24px 18px; }.message { max-width: 94%; }.composer { padding: 13px 18px; }.composer-footer { align-items: flex-start; flex-direction: column; }.composer-actions { width: 100%; justify-content: space-between; }.dialog, .debrief-card { padding: 25px 20px; }.debrief-actions { justify-content: stretch; }.debrief-actions .button { flex: 1; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+/* Difficulty badge in the practice room top bar */
+.mode-badge { padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: #c5cedd; background: rgba(255,255,255,.08); }
+.mode-badge.tough { color: #f6c857; background: rgba(246,200,87,.12); }
+.mode-badge.aggressive { color: #ff8a93; background: rgba(224,88,98,.18); }
+.mode-badge.supportive { color: #44d7a8; background: rgba(68,215,168,.12); }
+
+/* Admin page */
+.admin-link { color: #cbd5e1; font-size: 13px; font-weight: 700; text-decoration: none; }
+.admin-link:hover { color: #fff; }
+.admin-page { max-width: 720px; margin: 0 auto; padding: 48px 24px 80px; }
+.admin-page h1 { margin: 6px 0 10px; font-family: Newsreader, serif; font-size: 40px; font-weight: 600; letter-spacing: -.02em; }
+.admin-lead { margin: 0 0 28px; color: var(--slate); line-height: 1.6; }
+.admin-card { display: grid; gap: 26px; padding: 28px; background: var(--paper); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 12px 40px rgba(17,24,39,.06); }
+.admin-field { margin: 0; padding: 0; border: 0; }
+.admin-field legend { margin-bottom: 10px; font-size: 13px; font-weight: 800; }
+.segmented { display: flex; gap: 4px; padding: 4px; background: var(--wash); border: 1px solid var(--line); border-radius: 11px; }
+.segmented button { flex: 1; padding: 9px 10px; border: 0; border-radius: 8px; color: var(--slate); background: transparent; font-size: 13px; font-weight: 700; }
+.segmented button:hover { color: var(--ink); }
+.segmented button.active { color: #fff; background: var(--accent); box-shadow: 0 2px 8px rgba(76,111,255,.3); }
+.admin-hint { margin: 8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.admin-toggle { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+.admin-toggle input { width: 18px; height: 18px; margin-top: 2px; accent-color: var(--accent); }
+.admin-toggle span { display: grid; gap: 3px; }
+.admin-toggle b { font-size: 14px; }
+.admin-toggle small { color: var(--muted); font-size: 13px; }
+.admin-password { display: grid; gap: 6px; font-size: 13px; font-weight: 700; }
+.admin-password input { padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.admin-actions { display: flex; align-items: center; justify-content: flex-end; gap: 16px; padding-top: 6px; border-top: 1px solid var(--line); }
+.admin-status { margin-right: auto; color: var(--slate); font-size: 13px; font-weight: 600; }
+@media (max-width: 560px) { .segmented { flex-wrap: wrap; } .segmented button { flex: 1 1 45%; } }

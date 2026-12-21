@@ -82,6 +82,42 @@ MISSION_CONTEXT = {
             "Award points only for behavior evident in the conversation. Deduct substantially for material factual errors, invented case details, unsupported certainty, or repeatedly failing to answer the question asked. Do not penalize the analyst for information that was not in the case or that Nomura-san had not yet disclosed, and do not count the same shortcoming twice across categories.",
             "The five category scores must add up to the total score. Calibrate honestly: a polished delivery does not offset incorrect claims, and a correct answer should not receive full credit if it is unsupported or irrelevant.",
             "In the debrief, show the exact format 'Analyst score: NN/100', then list each category score as points earned over its maximum. Briefly cite specific statements or omissions from the conversation that explain the score. Give one strength and up to two concrete improvements; do not invent evidence or feedback.",
+            "Write the debrief in plain text with no markdown (no asterisks or bullet symbols), because it is spoken aloud. Put each category on its own line as 'Category name: earned/max', then a line starting 'Strength:' and a line starting 'Improvement:' for each improvement.",
         ],
     },
 }
+
+# Difficulty presets selected from the /admin page. Each one adds tone rules to the
+# client prompt and a style for cutting in while the analyst is still speaking.
+PERSONAS = {
+    "supportive": {
+        "label": "Supportive",
+        "tone": "Be patient and encouraging. If the analyst struggles, give a gentle hint about what you would want to hear. Acknowledge good points warmly.",
+        "cut_in": "Politely and warmly cut in with a short clarifying question about what they just said.",
+    },
+    "standard": {
+        "label": "Standard",
+        "tone": "Be direct, time-conscious and politely skeptical, as described in your profile.",
+        "cut_in": "Politely cut in with one brief follow-up question about the point they are making.",
+    },
+    "tough": {
+        "label": "Tough",
+        "tone": "Be noticeably skeptical. Press for specific figures whenever a claim is vague, show impatience with long-winded or generic answers, and do not accept an answer until it is supported.",
+        "cut_in": "Cut in firmly: say the point is too vague and ask for the specific figure or evidence.",
+    },
+    "aggressive": {
+        "label": "Aggressive",
+        "tone": "Be blunt, impatient and combative, like a CIO who thinks the meeting is wasting time. Challenge claims sharply, question whether the analyst has done the work, push back hard on optimism, and remind them you have little time. Stay professional: no insults, profanity or personal attacks.",
+        "cut_in": "Cut in sharply and impatiently: stop the monologue, challenge the weakest claim just made, or demand the specific number.",
+    },
+}
+
+INTERRUPTION_LEVELS = {
+    # user_turn_limit triggers a cut-in while the analyst is still speaking;
+    # min_delay is how quickly the client replies at a pause.
+    "off": {"label": "Off", "user_turn_limit": None, "min_delay": 0.6},
+    "occasional": {"label": "Occasional", "user_turn_limit": {"max_words": 45, "max_duration": 18.0}, "min_delay": 0.3},
+    "frequent": {"label": "Frequent", "user_turn_limit": {"max_words": 22, "max_duration": 9.0}, "min_delay": 0.1},
+}
+
+DEFAULT_SETTINGS = {"difficulty": "standard", "interruptions": "off", "speak_debrief": False}
