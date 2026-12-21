@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DIFFICULTY_LABELS } from "./Admin";
 import { ParticipantKind, Room, RoomEvent, Track } from "livekit-client";
 
 const MIC_TAIL_MS = 900;
@@ -36,13 +37,20 @@ function isAgent(participant) {
   return participant?.isAgent === true || participant?.kind === ParticipantKind.AGENT || String(participant?.identity || "").startsWith("agent");
 }
 
+// Accepts "Label: 28/35" lines as well as single-line markdown such as
+// "- **Label (28/35):** ... **Strength:** ... **Improvements:** 1. ... 2. ...".
 function parseDebrief(text) {
-  const scoreMatch = text.match(/Analyst score:\s*(\d{1,3})\s*\/\s*100/i);
-  const categories = [...text.matchAll(/^([^\n:]{3,90}):\s*(\d{1,3})\s*\/\s*(\d{1,3})/gim)]
+  const clean = text.replace(/\*\*/g, "");
+  const scoreMatch = clean.match(/Analyst score:\s*(\d{1,3})\s*\/\s*100/i);
+  const categories = [...clean.matchAll(/(?:^|[\n•-]\s*)([A-Z][^\n:()]{2,80}?)\s*(?:\((\d{1,3})\s*\/\s*(\d{1,3})\)\s*:|:\s*(\d{1,3})\s*\/\s*(\d{1,3}))/gm)]
     .filter((match) => !/analyst score/i.test(match[1]))
-    .map((match) => ({ label: match[1].trim(), score: Number(match[2]), total: Number(match[3]) }));
-  const strength = text.match(/(?:strength|what worked)\s*:\s*([^\n]+)/i)?.[1]?.trim();
-  const improvements = [...text.matchAll(/(?:improvement|next step)\s*:\s*([^\n]+)/gi)].map((match) => match[1].trim());
+    .map((match) => ({ label: match[1].trim(), score: Number(match[2] ?? match[4]), total: Number(match[3] ?? match[5]) }));
+  const strength = clean.match(/(?:strength|what worked)\s*:\s*(.+?)(?=\s*(?:improvements?|next steps?)\s*:|\n|$)/is)?.[1]?.trim();
+  let improvements = [...clean.matchAll(/(?:improvement|next step)\s*:\s*([^\n]+)/gi)].map((match) => match[1].trim());
+  const section = clean.match(/(?:improvements?|next steps?)\s*:\s*([\s\S]+)/i)?.[1];
+  if (section && /(?:^|\s)\d[.)]\s/.test(section)) {
+    improvements = section.split(/(?:^|\s)\d[.)]\s+/).map((item) => item.replace(/\s*Thank you\b[\s\S]*$/i, "").trim()).filter(Boolean);
+  }
   return { score: scoreMatch?.[1] ?? "—", categories, strength, improvements, raw: text };
 }
 
@@ -268,7 +276,7 @@ export default function App() {
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><span className="brand-mark">P</span><span>Pitchroom</span><span className="brand-context">IB practice</span></div>
-      <div className="topbar-actions"><span className={`connection ${connection}`}><i />{connection === "connected" ? "Live session" : connection === "connecting" ? "Connecting" : "Ready to join"}</span><button className="icon-button" onClick={loadSession} title="Start a new practice session" aria-label="Start a new practice session"><Icon name="refresh" /></button></div>
+      <div className="topbar-actions">{session.settings && <span className={`mode-badge ${session.settings.difficulty}`} title="Set on the /admin page">{DIFFICULTY_LABELS[session.settings.difficulty] ?? session.settings.difficulty}{session.settings.interruptions !== "off" ? " · interrupts" : ""}</span>}<span className={`connection ${connection}`}><i />{connection === "connected" ? "Live session" : connection === "connecting" ? "Connecting" : "Ready to join"}</span><button className="icon-button" onClick={loadSession} title="Start a new practice session" aria-label="Start a new practice session"><Icon name="refresh" /></button></div>
     </header>
 
     <main className="workspace">
@@ -301,7 +309,7 @@ function Details({ title, items }) { return <details><summary>{title}<Icon name=
 
 function Transcript({ messages, clientName, agentState }) {
   const endRef = useRef(null);
-  useEffect(() => endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }), [messages, agentState]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, agentState]);
   return <div className="transcript" aria-live="polite">{messages.length === 0 && <div className="empty-transcript"><span className="empty-icon">✦</span><h2>Your conversation starts here</h2><p>Join the meeting when you are ready. {clientName} will open the discussion.</p></div>}{messages.map((message) => <article className={`message ${message.role}`} key={message.id}>{message.role !== "system" && <div className="message-meta"><span>{message.speaker || (message.role === "client" ? clientName : "You")}</span><time>{formatTime(message.createdAt)}</time>{message.typed && <em>Typed</em>}</div>}<p>{message.text}</p></article>)}{agentState === "thinking" && <div className="typing-indicator" aria-label={`${clientName} is thinking`}><i /><i /><i /></div>}<div ref={endRef} /></div>;
 }
 

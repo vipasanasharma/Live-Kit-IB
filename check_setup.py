@@ -1,7 +1,7 @@
 """Preflight check: verify every credential the app needs before starting it.
 
 Run directly (``python check_setup.py``) or via start.ps1. Exits non-zero and
-explains what to fix when LiveKit, Groq, or Deepgram reject the configuration.
+explains what to fix when LiveKit, AWS Bedrock, or Deepgram reject the configuration.
 Secrets are never printed.
 """
 
@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env.local")
 
-REQUIRED = ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "GROQ_API_KEY", "DEEPGRAM_API_KEY"]
+REQUIRED = ["LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "DEEPGRAM_API_KEY"]
 
 
 def http_status(url: str, auth_header: str) -> tuple[int | None, str]:
@@ -56,13 +56,15 @@ async def check_livekit() -> str | None:
     return f"Could not reach LiveKit at {os.environ['LIVEKIT_URL']}: {last_error}"
 
 
-def check_groq() -> str | None:
-    status, body = http_status("https://api.groq.com/openai/v1/models", f"Bearer {os.environ['GROQ_API_KEY']}")
-    if status == 200:
-        return None
-    if status in (401, 403):
-        return "Groq rejected GROQ_API_KEY. Create a new key at https://console.groq.com/keys."
-    return f"Could not verify GROQ_API_KEY (status {status}): {body[:200]}"
+def check_bedrock() -> str | None:
+    try:
+        import boto3
+        region = os.getenv("AWS_REGION", "us-east-1")
+        boto3.client("sts", region_name=region).get_caller_identity()
+        boto3.client("bedrock", region_name=region).list_foundation_models(byProvider="Anthropic")
+    except Exception as exc:
+        return f"AWS credentials/Bedrock access failed: {exc}"
+    return None
 
 
 def check_deepgram() -> str | None:
@@ -82,13 +84,13 @@ def main() -> int:
 
     problems = [
         problem
-        for problem in (asyncio.run(check_livekit()), check_groq(), check_deepgram())
+        for problem in (asyncio.run(check_livekit()), check_bedrock(), check_deepgram())
         if problem
     ]
     for problem in problems:
         print(f"- {problem}")
     if not problems:
-        print("LiveKit, Groq and Deepgram credentials are valid.")
+        print("LiveKit, AWS Bedrock and Deepgram credentials are valid.")
     return 1 if problems else 0
 
 

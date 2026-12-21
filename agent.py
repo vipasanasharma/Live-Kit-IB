@@ -20,15 +20,22 @@ from datetime import datetime
 from dotenv import load_dotenv
 from livekit import agents, rtc
 from livekit.agents import AutoSubscribe, JobContext, WorkerOptions, cli, AgentSession, llm
-from livekit.plugins import deepgram, silero, groq
+from livekit.agents.voice import room_io
+from livekit.agents.voice.room_io.types import _default_text_input_cb
+from livekit.plugins import deepgram, silero, aws
 
 # Resolve .env.local next to this file so the agent works from any working directory.
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local"))
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+BEDROCK_MODEL = os.getenv("BEDROCK_MODEL", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
+AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 # The IB client roleplay is the default. Set KNOWLEDGE_MODULE=knowledge (or
 # knowledge_jane) to run one of the original advisor cartridges instead.
 KNOWLEDGE_MODULE = os.getenv("KNOWLEDGE_MODULE", "knowledge_ib")
 knowledge = importlib.import_module(KNOWLEDGE_MODULE)
+# Difficulty presets (only the IB cartridge defines them; others get a neutral default).
+PERSONAS = getattr(knowledge, "PERSONAS", {"standard": {"label": "Standard", "tone": "", "cut_in": "Politely cut in briefly."}})
+INTERRUPTION_LEVELS = getattr(knowledge, "INTERRUPTION_LEVELS", {"off": {"user_turn_limit": None, "min_delay": 0.1}})
+DEFAULT_SETTINGS = getattr(knowledge, "DEFAULT_SETTINGS", {"difficulty": "standard", "interruptions": "off", "speak_debrief": False})
 IS_IB_ROLEPLAY = getattr(knowledge, "MISSION_CONTEXT", {}).get("scenario_type") == "ib_client_roleplay"
 AGENT_ROLE_LABEL = "CLIENT AVATAR" if IS_IB_ROLEPLAY else "ADVISOR"
 USER_ROLE_LABEL = "ANALYST" if IS_IB_ROLEPLAY else "CLIENT"
@@ -166,8 +173,10 @@ When the conversation begins, greet the client warmly and pivot to the opening h
     return UNIVERSAL_SYSTEM_PROMPT
 
 
-def build_ib_client_system_prompt(scenario: dict) -> str:
+def build_ib_client_system_prompt(scenario: dict, settings: dict | None = None) -> str:
     """Build a client-avatar prompt for analyst stock-pitch practice."""
+    settings = settings or DEFAULT_SETTINGS
+    persona = PERSONAS.get(settings["difficulty"], PERSONAS["standard"])
     avatar = scenario["avatar"]
     company = scenario["stock_case"]
     training = scenario["training"]
@@ -208,8 +217,7 @@ volunteer case facts unless they ask a specific factual question. Respond to wha
 says, ask natural follow-up questions, and raise objections that fit your profile. Keep most turns to
 one or two spoken sentences (under 40 words).
 Ask only one question at a time. Do not fire a list of questions in a row or sound like a scripted
-executive reading a memo. If the analyst is still speaking, you may gently interrupt with a brief
-follow-up or clarification, but keep it natural and brief.
+executive reading a memo.
 Keep the conversation anchored to the real discussion: the company's business, the mandate, the key
 risks, valuation logic, and what would change your view, while letting the analyst explain the company
 and thesis. Discuss case facts only in response to a specific question. If the analyst drifts to something unrelated,
@@ -227,15 +235,19 @@ says they want to stop. The ten minutes in the opening is only roleplay context,
 timeout. After delivering the debrief, give a brief closing and do not resume the roleplay unless the
 analyst explicitly asks to start again.
 
+### DIFFICULTY: {persona['label'].upper()}
+{persona['tone']}
+Even at this difficulty, the case facts, answer check and rubric above still apply.
+
 ### OPENING
 Say this naturally to begin: “{training['opening_line']}”
 """
 
 
-def build_system_prompt(mission_context: dict) -> str:
+def build_system_prompt(mission_context: dict, settings: dict | None = None) -> str:
     """Select the prompt format supported by the chosen knowledge cartridge."""
     if mission_context.get("scenario_type") == "ib_client_roleplay":
-        return build_ib_client_system_prompt(mission_context)
+        return build_ib_client_system_prompt(mission_context, settings)
     return build_universal_system_prompt(mission_context)
 
 
@@ -249,14 +261,90 @@ class UniversalAdvisor(agents.Agent):
     Attributes:
         instructions: System prompt generated from mission context
     """
-    def __init__(self, mission_context: dict):
+    def __init__(self, mission_context: dict, settings: dict | None = None, on_debrief=None):
         """Initialize the advisor with a mission context cartridge.
         
         Args:
             mission_context: Dictionary containing complete agent configuration
+            settings: Trainer settings from /admin (difficulty, interruptions, speak_debrief)
+            on_debrief: Coroutine called with the debrief text when it is delivered silently
         """
-        system_prompt = build_system_prompt(mission_context)
+        self.settings = settings or DEFAULT_SETTINGS
+        self._on_debrief = on_debrief
+        self._debrief_done = False
+        system_prompt = build_system_prompt(mission_context, self.settings)
         super().__init__(instructions=system_prompt)
+
+    def wants_silent_debrief(self, text: str) -> bool:
+        return (
+            IS_IB_ROLEPLAY
+            and not self.settings.get("speak_debrief")
+            and is_debrief_request(text)
+        )
+
+    async def deliver_silent_debrief(self, user_text: str) -> None:
+        """Write the debrief with the LLM and send it as text only, without speech."""
+        if self._debrief_done:
+            return
+        self._debrief_done = True
+        ctx = llm.ChatContext.empty()
+        ctx.add_message(role="system", content=str(self.instructions))
+        for item in self.chat_ctx.items:
+            if isinstance(item, llm.ChatMessage) and item.role in ("user", "assistant") and item.text_content:
+                ctx.add_message(role=item.role, content=item.text_content)
+        ctx.add_message(role="user", content=user_text)
+        ctx.add_message(
+            role="system",
+            content="The simulation has ended. Step out of character and write the debrief now, "
+            "following the private debrief rubric exactly. This debrief is shown as text, not spoken.",
+        )
+        text = ""
+        async with self.session.llm.chat(chat_ctx=ctx) as stream:
+            async for chunk in stream:
+                if chunk.delta and chunk.delta.content:
+                    text += chunk.delta.content
+        if self._on_debrief:
+            await self._on_debrief(text.strip())
+
+    async def on_user_turn_completed(self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage) -> None:
+        text = new_message.text_content or ""
+        if self.wants_silent_debrief(text):
+            self.session.interrupt(force=True)
+            await self.deliver_silent_debrief(text)
+            raise llm.StopResponse()
+
+    async def on_user_turn_exceeded(self, ev) -> None:
+        """Cut in while the analyst is still talking (enabled from /admin)."""
+        persona = PERSONAS.get(self.settings["difficulty"], PERSONAS["standard"])
+        logger.info(f"CUT_IN after {ev.accumulated_word_count} words / {ev.duration:.1f}s")
+        await self.session.generate_reply(
+            user_input=ev.transcript,
+            instructions=(
+                "The analyst is still mid-sentence and has been talking for a while. "
+                f"{persona['cut_in']} Use at most 15 words. Stay in character."
+            ),
+            allow_interruptions=False,
+            tool_choice="none",
+        )
+
+
+def is_debrief_request(text: str) -> bool:
+    lowered = text.lower()
+    return "end simulation" in lowered or "debrief" in lowered
+
+
+def parse_settings(metadata: str | None) -> dict:
+    """Read the /admin settings snapshot the API put in the analyst's token."""
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        settings.update({k: v for k, v in json.loads(metadata or "{}").items() if k in settings})
+    except (ValueError, AttributeError):
+        logger.warning("Ignoring unreadable participant metadata")
+    if settings["difficulty"] not in PERSONAS:
+        settings["difficulty"] = DEFAULT_SETTINGS["difficulty"]
+    if settings["interruptions"] not in INTERRUPTION_LEVELS:
+        settings["interruptions"] = DEFAULT_SETTINGS["interruptions"]
+    return settings
 
 
 async def _broadcast_message(room: rtc.Room, message_type: str, text: str, speaker: str | None = None) -> None:
@@ -307,7 +395,10 @@ async def entrypoint(ctx: JobContext):
         client_name = mission_context["avatar"]["name"]
     else:
         client_name = mission_context["client"]["identity"]["name"]
+    settings = parse_settings(participant.metadata)
+    interruption = INTERRUPTION_LEVELS[settings["interruptions"]]
     logger.info(f"Client {client_name} joined: {participant.identity}")
+    logger.info(f"SETTINGS: {settings}")
     print(f"✅ Client {client_name} ({participant.identity}) connected", flush=True)
 
     # Configure VAD (Voice Activity Detection) for responsive speech recognition
@@ -316,12 +407,27 @@ async def entrypoint(ctx: JobContext):
         min_silence_duration=0.3
     )
 
+    async def send_debrief(text: str) -> None:
+        print(f"\n\033[92m📋 DEBRIEF:\n{text}\033[0m\n", flush=True)
+        logger.info(f"DEBRIEF_SENT: {text}")
+        await _broadcast_message(ctx.room, "debrief", text, speaker=AGENT_ROLE_LABEL)
+
     # Build the Universal Advisor from MISSION_CONTEXT cartridge
-    advisor = UniversalAdvisor(mission_context=knowledge.MISSION_CONTEXT)
+    advisor = UniversalAdvisor(
+        mission_context=knowledge.MISSION_CONTEXT, settings=settings, on_debrief=send_debrief
+    )
     
     # Create session; transcript text is logged and broadcast from conversation events
     debrief_requested = False
     _background_tasks: set[asyncio.Task] = set()  # keep broadcast tasks referenced until done
+
+    turn_handling = {
+        "endpointing": {"min_delay": interruption["min_delay"]},
+        "interruption": {"enabled": True},
+    }
+    if interruption["user_turn_limit"]:
+        # Lets the client cut in while the analyst is still talking.
+        turn_handling["user_turn_limit"] = interruption["user_turn_limit"]
 
     session = AgentSession(
         vad=tuned_vad,
@@ -329,22 +435,19 @@ async def entrypoint(ctx: JobContext):
             model="nova-2",
             language="en"
         ),
-        llm=groq.LLM(
-            model=GROQ_MODEL,
-            api_key=os.getenv("GROQ_API_KEY")
+        llm=aws.LLM(
+            model=BEDROCK_MODEL,
+            region=AWS_REGION,
         ),
         tts=deepgram.TTS(model="aura-2-mars-en"),
-        turn_handling={
-            "endpointing": {"min_delay": 0.1},
-            "interruption": {"enabled": True},
-        },
+        turn_handling=turn_handling,
     )
 
     @session.on("close")
     def on_session_close(event):
         """Tell the analyst when the avatar stops because of a provider error.
 
-        Without this, an invalid Groq/Deepgram key leaves the avatar silently in
+        Without this, an invalid AWS/Deepgram credential leaves the avatar silently in
         the room and the UI waiting forever.
         """
         if event.error is None:
@@ -390,7 +493,20 @@ async def entrypoint(ctx: JobContext):
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
-    await session.start(room=ctx.room, agent=advisor)
+    async def on_text_input(sess: AgentSession, ev: room_io.TextInputEvent) -> None:
+        """Typed messages skip on_user_turn_completed, so route the debrief here too."""
+        # force: a cut-in is spoken with allow_interruptions=False and would otherwise raise
+        await sess.interrupt(force=True)
+        if advisor.wants_silent_debrief(ev.text):
+            await advisor.deliver_silent_debrief(ev.text)
+            return
+        await _default_text_input_cb(sess, ev)
+
+    await session.start(
+        room=ctx.room,
+        agent=advisor,
+        room_options=room_io.RoomOptions(text_input=room_io.TextInputOptions(text_input_cb=on_text_input)),
+    )
     
     # Build dynamic greeting from cartridge instructions
     if mission_context.get("scenario_type") == "ib_client_roleplay":
